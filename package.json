@@ -1,0 +1,22 @@
+{
+  "name": "concert-compass",
+  "version": "1.0.0",
+  "description": "",
+  "directories": {
+    "doc": "docs",
+    "test": "test"
+  },
+  "scripts": {
+    "dev": "wrangler d1 migrations apply concert-compass --local && wrangler dev",
+    "test": "node --test test/",
+    "deploy": "wrangler d1 migrations apply concert-compass --remote && wrangler deploy"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "devDependencies": {
+    "wrangler": "^4.151.1"
+  },
+  "private": true
+}

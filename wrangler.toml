@@ -1,0 +1,20 @@
+name = "concert-compass"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "concert-compass"
+database_id = "local-dev-placeholder"  # replace with the id from `wrangler d1 create concert-compass`
+migrations_dir = "migrations"
+
+[triggers]
+crons = ["0 * * * *"]
+
+[vars]
+DEMO_MODE = "true"  # enables /api/dev/* simulation endpoints; set "false" in production

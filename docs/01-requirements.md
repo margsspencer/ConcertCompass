@@ -1,0 +1,124 @@
+# Concert Compass — Requirements Document
+
+Team: Never Banana (Margaret Spencer, Malcolm Raupp) · CSC 331 · Source: *Project Report 1 – Requirement Analysis* (six user interviews)
+
+## 1. Problem
+
+Concert information is scattered across artist sites, venues, ticketing sites and social media. Fans usually learn about a show *after* tickets go on sale, when prices have risen or the show has sold out. No tool combines a fan's **listening history**, **location** and **ticket-sale timing**. Interviewees also said too many notifications would make them quit, so any solution must be selective.
+
+## 2. Target users
+
+| User | Needs |
+|---|---|
+| Regular concert-goer (primary) | Know the moment tickets go on sale for artists they follow or stream |
+| Occasional concert-goer | Track shows for artists they stream but don't follow on social media |
+| Student / budget fan | Early notice and a price ceiling so alerts are affordable |
+| Secondary: small venues & artists | Reach fans whose listening history matches their shows |
+
+## 3. Pain points → features (from interviews)
+
+| Pain point | Feature that answers it |
+|---|---|
+| Finding out late means paying more | Immediate on-sale alert (not a digest) |
+| Find a show, forget to buy, return to a higher price | Save a show + reminder with configurable lead time |
+| Too many notifications → quit | Only flagged artists trigger alerts; recommendations live in their own tab |
+| Discovery only via artists they follow | Link Spotify/Apple Music; flag top artists automatically |
+| Typing every favorite artist is tedious | Streaming-account import |
+| Alerts outside budget are noise | Price ceiling filter |
+
+## 4. Scope of this prototype
+
+In scope: every functional requirement below, running end-to-end on Cloudflare Workers + D1, with a mobile-first web UI.
+
+Simulated (clearly isolated behind interfaces so they can be swapped for real services):
+- **Concert data service** — a mock provider (`src/providers/mock.js`) standing in for Ticketmaster/Bandsintown.
+- **Streaming link** — a demo "link" that imports canned top artists. Real Spotify OAuth needs a registered developer app; the data model and unlink/privacy behavior are real.
+- **Email** — alert emails are written to the server log and the alert record (`email_status = logged`), not sent.
+- **Apple Music** — offered as a provider option using the same demo path (the report ranks it second after Spotify).
+- **Browser push** — out of scope (report: "email first, push later").
+
+## 5. Functional requirements
+
+| ID | Requirement |
+|---|---|
+| FR1 | Users can register, log in and log out. |
+| FR2 | Users can link/unlink Spotify or Apple Music; linking flags the user's top artists. |
+| FR3 | Users can add, remove and edit artists and genres manually. |
+| FR4 | Users can set a preferred city, a travel radius (miles) and an optional price ceiling. |
+| FR5 | Every concert listing shows venue, date, city, distance and a ticket link. |
+| FR6 | The alert engine creates an alert **only** for flagged artists, once per user per concert, when tickets are confirmed on sale. |
+| FR7 | The price ceiling applies to all alerts. If price is not yet posted, the alert is sent with a "price not posted" note. |
+| FR8 | Recommendations (similar-genre shows, small local venues) appear in their own tab and never trigger alerts. |
+| FR9 | Users can save a concert and get a reminder N days before the show (N configurable). |
+| FR10 | Users can turn email alerts off; alerts then appear only on the dashboard. |
+| FR11 | Users can unflag an artist and alerts for that artist stop. |
+| FR12 | Users can report a broken ticket link from an alert; the system re-checks the seller listing and updates the link. |
+| FR13 | If a saved concert is cancelled or postponed, the user gets an update alert; unsaved flagged concerts get nothing. |
+| FR14 | The system keeps a history of all alerts sent. |
+
+### Alert decision rules (use case "Receive an On-Sale Alert")
+
+An alert is created only if **all** hold:
+1. Concert status is *scheduled* (not cancelled/postponed).
+2. An on-sale date is confirmed and has passed (1b: no date → no alert).
+3. The on-sale happened *after* the user flagged the artist (no flood of old shows on signup).
+4. Venue is within the user's radius (3a).
+5. Ticket price ≤ ceiling (4a); price unknown → send with note (4b).
+6. The ticket seller confirms availability (5a: unreachable → hold and retry next run; no record is written).
+7. No alert already exists for this user + concert.
+
+## 6. Non-functional requirements
+
+| ID | Requirement | How the prototype meets it |
+|---|---|---|
+| NFR1 | Alerts must be accurate | Seller verification step; alert rules above are unit tested |
+| NFR2 | Works on a phone browser | Mobile-first single-column layout, bottom tab bar, 44px touch targets |
+| NFR3 | Never store streaming passwords | Auth delegated to the provider; only artist names are stored |
+| NFR4 | Hosted on Cloudflare | Worker + D1 + static assets; no other infrastructure |
+| NFR5 | Concert data refreshed hourly | Worker cron trigger `0 * * * *` runs refresh then the alert engine |
+| NFR6 | Previous alerts recorded | `alerts` table, unique per user/concert/kind |
+| NFR7 | Listening data used only for matching, deleted on disconnect | Unlinking deletes every artist imported from that provider |
+| NFR8 | Available during on-sale windows | Stateless Workers scale automatically; engine is idempotent so a retry is safe |
+| NFR9 | Passwords protected | PBKDF2-SHA256 with per-user salt; session tokens stored only as SHA-256 hashes; HttpOnly SameSite cookie |
+
+## 7. Expected system behavior
+
+**Happy path.** Malcolm registers → links Spotify (top artists flagged) → sets city Winston-Salem, radius 50 mi, ceiling $120 → at the next hourly run an artist he flagged is on sale 40 miles away → the system verifies with the seller, saves one alert, "sends" one email → he opens the alert (with artist, date, venue, city, distance, price, link) and buys.
+
+**Edge behavior.**
+
+| Situation | Behavior |
+|---|---|
+| Concert data service down | Keep last saved data; retry at next refresh |
+| On-sale date unknown | No alert |
+| Outside radius / over price ceiling | No alert |
+| Price not posted | Alert with note |
+| Seller unreachable | No alert recorded; retried next run |
+| Alerts turned off | Alert appears on dashboard only |
+| Engine runs twice | No duplicate alerts |
+| Broken link reported | Link re-resolved from the provider and alert updated |
+
+## 8. Domain model
+
+`User` 1—* `UserArtist` *—1 `Artist` 1—* `Concert` *—1 `Venue` *—1 `City`
+`User` 1—* `SavedConcert` *—1 `Concert` · `User` 1—* `Alert` *—1 `Concert`
+
+## 9. Architecture
+
+```
+Browser (static SPA in /public)  ──fetch /api/*──▶  Cloudflare Worker (src/index.js)
+                                                      ├─ routes, auth (src/auth.js)
+                                                      ├─ alert engine (src/alerts.js)
+                                                      ├─ concert provider (src/providers/mock.js)
+                                                      └─ D1 database (migrations/0001_init.sql)
+          cron: hourly ─▶ refresh concerts ─▶ run alert engine
+```
+
+## 10. Acceptance criteria
+
+1. A new user can register, set preferences, flag artists and see nearby concerts with distance and ticket links.
+2. Simulating an on-sale for a flagged in-range concert creates exactly one alert; re-running creates none.
+3. Out-of-radius, over-ceiling, unflagged-artist and unconfirmed-date concerts create none.
+4. Turning email off yields dashboard-only alerts.
+5. Unlinking a streaming service removes the imported artists.
+6. The UI is usable at 375px width.
