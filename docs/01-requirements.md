@@ -69,17 +69,23 @@ An alert is created only if **all** hold:
 
 ## 6. Non-functional requirements
 
-| ID | Requirement | How the prototype meets it |
+Each NFR is a quality attribute with a target we can test.
+
+| ID | Requirement (target) | How the prototype meets it / how we verify |
 |---|---|---|
-| NFR1 | Alerts must be accurate | Seller verification step; alert rules above are unit tested |
-| NFR2 | Works on a phone browser | Mobile-first single-column layout, bottom tab bar, 44px touch targets |
-| NFR3 | Never store streaming passwords | Auth delegated to the provider; only artist names are stored |
-| NFR4 | Hosted on Cloudflare | Worker + D1 + static assets; no other infrastructure |
-| NFR5 | Concert data refreshed hourly | Worker cron trigger `0 * * * *` runs refresh then the alert engine |
-| NFR6 | Previous alerts recorded | `alerts` table, unique per user/concert/kind |
-| NFR7 | Listening data used only for matching, deleted on disconnect | Unlinking deletes every artist imported from that provider |
-| NFR8 | Available during on-sale windows | Stateless Workers scale automatically; engine is idempotent so a retry is safe |
-| NFR9 | Passwords protected | PBKDF2-SHA256 with per-user salt; session tokens stored only as SHA-256 hashes; HttpOnly SameSite cookie |
+| NFR1 | **Accuracy.** Fewer than 1 in 100 on-sale alerts are sent for a show that is not actually on sale. | Every alert passes the 7 decision rules below and a seller check; rules are unit tested. Measured against live listings once real concert data is connected. |
+| NFR2 | **Mobile usability.** Every screen is usable at 375px width with touch targets of at least 44px. | Single-column layout, bottom tab bar, 44px minimum button height. Checked in browser device mode. |
+| NFR3 | **Credential safety.** Streaming-service passwords are never seen or stored by Concert Compass. | Linking uses the provider's own sign-in; only artist names are stored. |
+| NFR4 | **Freshness.** Concert data is refreshed at least once an hour, and an alert goes out within 1 hour of a verified on-sale (24 hours at most). | Cron trigger `0 * * * *` runs refresh, then the alert engine. |
+| NFR5 | **Privacy.** Imported listening data is used only for matching and is deleted as soon as the user disconnects the service. | Unlinking deletes every artist imported from that provider (end-to-end tested). |
+| NFR6 | **Availability.** 99.5% uptime during on-sale windows; a failed or repeated engine run never creates duplicate alerts. | Stateless Workers scale automatically; the engine is idempotent (unique per user, concert, kind; tested). |
+| NFR7 | **Password security.** User passwords are stored only as salted hashes (PBKDF2-SHA256, 100,000 iterations); session tokens are stored only as SHA-256 hashes in HttpOnly, SameSite cookies. | `src/auth.js`. Weak passwords (under 8 characters) are rejected. |
+
+### Constraints (not quality attributes)
+
+- Hosted on Cloudflare (Workers, D1, static assets) on the free tier.
+- Concert data, streaming link, email and the ticket-seller check sit behind swappable interfaces; the prototype uses mock implementations.
+- Most major ticket sellers do not offer a public availability-check API. Until one is available, the seller check (rule 6) will cross-check the on-sale date against a second source (the seller's public event listing) and alert only when both agree.
 
 ## 7. Expected system behavior
 

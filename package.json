@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "wrangler d1 migrations apply concert-compass --local && wrangler dev",
-    "test": "node --test test/",
+    "test": "node --test",
     "deploy": "wrangler d1 migrations apply concert-compass --remote && wrangler deploy"
   },
   "keywords": [],

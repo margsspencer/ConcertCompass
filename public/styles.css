@@ -52,3 +52,4 @@ input, select { font: inherit; width: 100%; min-height: 44px; padding: 0 12px; b
 .demo { border-style: dashed; }
 .demo select { margin-bottom: 8px; }
 @media (min-width: 700px) { .tabs { max-width: 640px; left: 50%; transform: translateX(-50%); border-radius: 12px 12px 0 0; border: 1px solid var(--line); } }
+#logout[hidden], .tabs[hidden] { display: none; }

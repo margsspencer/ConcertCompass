@@ -123,7 +123,7 @@ async function alertsTab() {
         h('span', { class: `badge ${a.kind === 'update' ? 'bad' : 'ok'}` }, label[a.kind])),
       h('div', { class: 'meta' }, `${a.venue} · ${a.city}`),
       h('div', { class: 'meta' }, `${fmtDate(a.starts_at)}${a.distance_miles != null ? ` · ${a.distance_miles} mi` : ''}${a.price_note ? ` · ${a.price_note}` : ''}`),
-      h('div', { class: 'meta' }, `Sent ${fmtDateTime(a.created_at)} · email ${a.email_status === 'logged' ? 'sent' : 'off (dashboard only)'}`),
+      h('div', { class: 'meta' }, `Sent ${fmtDateTime(a.created_at)} · email ${a.email_status === 'logged' ? 'logged (demo)' : 'off (dashboard only)'}`),
       h('div', { class: 'row', style: 'margin-top:10px' },
         a.kind !== 'update' ? h('a', { class: 'btn primary small', href: a.ticket_url, target: '_blank', rel: 'noopener noreferrer' }, 'Open tickets') : null,
         a.kind !== 'update' ? h('button', { class: 'small', onclick: guard(async () => { await api(`/api/alerts/${a.id}/report-link`, { method: 'POST' }); toast('Thanks — we re-checked the seller listing and updated the link'); render(); }) },
