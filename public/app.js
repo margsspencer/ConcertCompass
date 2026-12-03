@@ -1,7 +1,7 @@
 // Concert Compass SPA. DOM is built with h() (textContent only) so API data is never parsed as HTML.
 const $ = (sel) => document.querySelector(sel);
 const view = $('#view');
-const state = { me: null, artists: [], cities: [], tab: 'concerts', concertScope: 'nearby', alertCount: 0 };
+const state = { me: null, artists: [], cities: [], features: {}, tab: 'concerts', concertScope: 'nearby', alertCount: 0 };
 
 const h = (tag, attrs = {}, ...kids) => {
   const el = document.createElement(tag);
@@ -185,8 +185,10 @@ async function settingsTab() {
         h('button', { class: 'danger', onclick: guard(async () => {
           const r = await api('/api/me/streaming', { method: 'DELETE' }); state.artists = r.artists; state.me.streaming_provider = null; toast('Disconnected and imported artists deleted'); render(); }) }, 'Disconnect'))
     : h('div', { class: 'row' }, ['spotify', 'apple'].map((p) => h('button', { onclick: guard(async () => {
-        const r = await api('/api/me/streaming', { method: 'POST', body: { provider: p } }); state.artists = r.artists; state.me.streaming_provider = p; toast('Linked — top artists flagged'); render(); }) },
-        p === 'spotify' ? 'Link Spotify' : 'Link Apple Music')));
+        // Real Spotify: leave for Spotify's own sign-in page; we come back to #settings.
+        if (p === 'spotify' && state.features.spotify_oauth) { location.href = '/api/me/streaming/spotify/start'; return; }
+        const r = await api('/api/me/streaming', { method: 'POST', body: { provider: p } }); state.artists = r.artists; state.me.streaming_provider = p; toast('Linked (demo) — sample artists flagged'); render(); }) },
+        p === 'spotify' ? `Link Spotify${state.features.spotify_oauth ? '' : ' (demo)'}` : 'Link Apple Music (demo)')));
 
   return [h('h2', {}, 'Settings'),
     h('section', { class: 'card' }, h('h3', { style: 'margin-top:0' }, 'Where and how much'),
@@ -198,7 +200,9 @@ async function settingsTab() {
       h('div', { class: 'field-hint' }, 'Off = alerts appear in the Alerts tab only.'),
       h('div', { style: 'margin-top:12px' }, h('button', { class: 'primary', onclick: save }, 'Save preferences'))),
     h('section', { class: 'card' }, h('h3', { style: 'margin-top:0' }, 'Music account'),
-      h('p', { class: 'meta' }, 'Demo: linking imports sample top artists. Production uses Spotify’s own sign-in, so we never see your password.'), stream),
+      h('p', { class: 'meta' }, state.features.spotify_oauth
+        ? 'You sign in on Spotify’s own page, so we never see your password. We read your top artists once and keep no Spotify login.'
+        : 'Demo: linking imports sample top artists. Real Spotify sign-in turns on when the app is configured.'), stream),
     h('section', { class: 'card' }, h('h3', { style: 'margin-top:0' }, 'Flagged artists'),
       h('p', { class: 'meta' }, 'You get an immediate alert only for these artists.'),
       h('div', { class: 'chips' }, chips.length ? chips : h('span', { class: 'meta' }, 'None yet')),
@@ -262,10 +266,27 @@ async function render() {
 async function boot() {
   try {
     const [me, cities] = await Promise.all([api('/api/me'), api('/api/cities')]);
-    state.me = me.user; state.artists = me.artists; state.cities = cities;
+    state.me = me.user; state.artists = me.artists; state.cities = cities; state.features = me.features ?? {};
     if (!state.me.city_id) state.tab = 'settings';
   } catch { state.me = null; }
   render();
+}
+
+// Coming back from Spotify's sign-in: show the result once, then clean the URL.
+const SPOTIFY_MSG = {
+  linked: (n) => (Number(n) ? `Spotify linked — ${n} artists flagged` : 'Spotify linked, but it had no top artists yet. Add some by hand below.'),
+  denied: () => 'Spotify link cancelled.',
+  expired: () => 'That Spotify sign-in expired. Please try again.',
+  'not-allowed': () => 'This Spotify account isn’t on the app’s tester list yet. Ask the team to add your Spotify email.',
+  error: () => 'Couldn’t link Spotify. Please try again.',
+};
+{
+  const q = new URLSearchParams(location.search);
+  const result = q.get('spotify');
+  if (result) {
+    history.replaceState(null, '', location.pathname + location.hash);
+    setTimeout(() => toast((SPOTIFY_MSG[result] ?? SPOTIFY_MSG.error)(q.get('n'))), 300);
+  }
 }
 
 window.addEventListener('hashchange', () => { state.tab = location.hash.slice(1) || 'concerts'; if (state.me) render(); });

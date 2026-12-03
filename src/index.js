@@ -1,7 +1,8 @@
 import { hashPassword, timingSafeEqual, createSession, userFromRequest, destroySession, sessionCookie, clearCookie } from './auth.js';
 import { runAlertEngine, refreshConcerts } from './alerts.js';
 import { haversineMiles } from './geo.js';
-import * as provider from './providers/mock.js';
+import { getSources, resolveTicketUrl, mock } from './providers/index.js';
+import * as spotify from './spotify.js';
 
 const json = (data, status = 200, headers = {}) =>
   new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json', ...headers } });
@@ -15,7 +16,7 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const CONCERT_SELECT = `
   SELECT c.id, c.starts_at, c.onsale_at, c.status, c.price_min, c.ticket_url,
          a.id AS artist_id, a.name AS artist, a.genre, v.name AS venue, v.capacity, ct.name AS city, ct.state,
-         ct.lat, ct.lon,
+         COALESCE(v.lat, ct.lat) AS lat, COALESCE(v.lon, ct.lon) AS lon,
          EXISTS (SELECT 1 FROM user_artists ua WHERE ua.user_id = :uid AND ua.artist_id = a.id) AS flagged,
          (SELECT remind_days FROM saved_concerts s WHERE s.user_id = :uid AND s.concert_id = c.id) AS saved_remind_days
   FROM concerts c JOIN artists a ON a.id = c.artist_id JOIN venues v ON v.id = c.venue_id JOIN cities ct ON ct.id = v.city_id`;
@@ -31,7 +32,7 @@ async function loadConcerts(db, user, now) {
   const { results } = await db.prepare(sql).bind(now).all();
   const home = await userCity(db, user);
   return results.map((r) => ({
-    id: r.id, artist: r.artist, artist_id: r.artist_id, genre: r.genre, venue: r.venue, small_venue: r.capacity < SMALL_VENUE_CAPACITY,
+    id: r.id, artist: r.artist, artist_id: r.artist_id, genre: r.genre, venue: r.venue, small_venue: r.capacity != null && r.capacity < SMALL_VENUE_CAPACITY,
     city: `${r.city}, ${r.state}`, starts_at: r.starts_at, onsale_at: r.onsale_at, status: r.status,
     on_sale: r.onsale_at != null && r.onsale_at <= now && r.status === 'scheduled',
     price_min: r.price_min, ticket_url: r.ticket_url, flagged: !!r.flagged, saved: r.saved_remind_days != null,
@@ -60,6 +61,20 @@ async function flagArtist(db, userId, name, genre, source, now) {
   return artist;
 }
 
+/** Flags many artists in one D1 batch (the free plan allows 50 queries per request). */
+async function flagArtists(db, userId, artists, source, now) {
+  const stmts = [];
+  for (const a of artists) {
+    stmts.push(db.prepare('INSERT OR IGNORE INTO artists (name, genre) VALUES (?, ?)').bind(a.name, a.genre ?? null));
+    if (a.genre) stmts.push(db.prepare('UPDATE artists SET genre = ? WHERE name = ? AND genre IS NULL').bind(a.genre, a.name));
+    stmts.push(db.prepare(
+      `INSERT OR IGNORE INTO user_artists (user_id, artist_id, source, created_at)
+       VALUES (?, (SELECT id FROM artists WHERE name = ?), ?, ?)`).bind(userId, a.name, source, now));
+  }
+  stmts.push(db.prepare('UPDATE users SET streaming_provider = ? WHERE id = ?').bind(source, userId));
+  await db.batch(stmts);
+}
+
 const listUserArtists = async (db, userId) =>
   (await db.prepare(
     `SELECT a.id, a.name, a.genre, ua.source FROM user_artists ua JOIN artists a ON a.id = ua.artist_id
@@ -67,7 +82,7 @@ const listUserArtists = async (db, userId) =>
 
 // ---- router ----------------------------------------------------------------
 
-async function handle(request, env, now) {
+async function handle(request, env, now, ctx) {
   const db = env.DB;
   const url = new URL(request.url);
   const path = url.pathname;
@@ -79,7 +94,7 @@ async function handle(request, env, now) {
 
   // Seed concert data on first use so a fresh database works immediately.
   const seeded = await db.prepare('SELECT 1 FROM concerts LIMIT 1').first();
-  if (!seeded) await refreshConcerts(db, now);
+  if (!seeded) await refreshConcerts(env, now);
 
   // ---- auth (public)
   if (path === '/api/auth/register' && method === 'POST') {
@@ -104,6 +119,20 @@ async function handle(request, env, now) {
     const token = await createSession(db, user.id, now);
     return json({ ok: true }, 200, { 'Set-Cookie': sessionCookie(token, secure) });
   }
+  // Spotify sends the fan back here. Public route: the one-time state identifies the user, because
+  // locally the sign-in returns on 127.0.0.1 where the localhost session cookie isn't sent.
+  if (path === spotify.CALLBACK_PATH && method === 'GET') {
+    const back = (origin, query) => Response.redirect(`${origin}/?${new URLSearchParams(query)}#settings`, 302);
+    try {
+      const { userId, returnTo, artists } = await spotify.finish(env, db, url.searchParams, now);
+      await flagArtists(db, userId, artists, 'spotify', now);
+      if (artists.length && getSources(env).tm) ctx.waitUntil(refreshConcerts(env, Date.now(), { artists: artists.map((a) => a.name) }).catch((e) => console.error(e)));
+      return back(returnTo, { spotify: 'linked', n: String(artists.length) });
+    } catch (err) {
+      console.error('spotify link failed:', err.message);
+      return back(err.returnTo ?? url.origin, { spotify: err.code ?? 'error' });
+    }
+  }
   if (path === '/api/cities' && method === 'GET') {
     return json((await db.prepare('SELECT id, name, state FROM cities ORDER BY name').all()).results);
   }
@@ -118,8 +147,11 @@ async function handle(request, env, now) {
     return json({ ok: true }, 200, { 'Set-Cookie': clearCookie(secure) });
   }
   if (path === '/api/me' && method === 'GET') {
-    return json({ user: await publicUser(db, user), artists: await listUserArtists(db, user.id) });
+    return json({ user: await publicUser(db, user), artists: await listUserArtists(db, user.id), features: { spotify_oauth: !!env.SPOTIFY_CLIENT_ID } });
   }
+  // Fetch real shows right away instead of waiting for the hourly run (no-op without a Ticketmaster key).
+  const fetchSoon = (only) => { if (getSources(env).tm) ctx.waitUntil(refreshConcerts(env, Date.now(), only).catch((e) => console.error(e))); };
+
   if (path === '/api/me/preferences' && method === 'PATCH') {
     const b = await readBody(request);
     if (!b) return fail(400, 'Invalid request.');
@@ -139,6 +171,10 @@ async function handle(request, env, now) {
     if ('email_alerts' in b) next.email_alerts = b.email_alerts ? 1 : 0;
     await db.prepare('UPDATE users SET city_id = ?, radius_miles = ?, price_ceiling = ?, email_alerts = ? WHERE id = ?')
       .bind(next.city_id, next.radius_miles, next.price_ceiling, next.email_alerts, user.id).run();
+    if (next.city_id && (next.city_id !== user.city_id || next.radius_miles !== user.radius_miles)) {
+      const c = await db.prepare('SELECT lat, lon FROM cities WHERE id = ?').bind(next.city_id).first();
+      fetchSoon({ cities: [{ lat: c.lat, lon: c.lon, radius: next.radius_miles }] });
+    }
     return json({ user: await publicUser(db, { ...user, ...next }) });
   }
 
@@ -149,6 +185,7 @@ async function handle(request, env, now) {
     if (!name) return fail(400, 'Artist name is required.');
     const genre = typeof b.genre === 'string' ? b.genre.trim().toLowerCase().slice(0, 40) : null;
     await flagArtist(db, user.id, name, genre, 'manual', now);
+    fetchSoon({ artists: [name] });
     return json({ artists: await listUserArtists(db, user.id) }, 201);
   }
   let r;
@@ -167,12 +204,18 @@ async function handle(request, env, now) {
     }
   }
 
-  // ---- streaming (demo link; real OAuth would replace the body of the POST)
+  // ---- streaming
+  // Real Spotify sign-in when SPOTIFY_CLIENT_ID is set; the POST below is the demo link (Apple Music, or no client id).
+  if (path === '/api/me/streaming/spotify/start' && method === 'GET') {
+    if (!env.SPOTIFY_CLIENT_ID) return fail(404, 'Spotify sign-in is not configured.');
+    return Response.redirect(await spotify.startUrl(env, db, user.id, url.origin, now), 302);
+  }
   if (path === '/api/me/streaming' && method === 'POST') {
     const b = await readBody(request);
     if (!['spotify', 'apple'].includes(b?.provider)) return fail(400, 'Unknown streaming service.');
-    for (const a of provider.topArtists(b.provider)) await flagArtist(db, user.id, a.name, a.genre, b.provider, now);
-    await db.prepare('UPDATE users SET streaming_provider = ? WHERE id = ?').bind(b.provider, user.id).run();
+    const top = mock.topArtists(b.provider);
+    await flagArtists(db, user.id, top, b.provider, now);
+    fetchSoon({ artists: top.map((a) => a.name) });
     return json({ artists: await listUserArtists(db, user.id), streaming_provider: b.provider });
   }
   if (path === '/api/me/streaming' && method === 'DELETE') {
@@ -237,7 +280,9 @@ async function handle(request, env, now) {
       'SELECT al.id, al.concert_id, c.external_id FROM alerts al JOIN concerts c ON c.id = al.concert_id WHERE al.id = ? AND al.user_id = ?')
       .bind(Number(r[1]), user.id).first();
     if (!alert) return fail(404, 'Alert not found.');
-    const fresh = provider.resolveTicketUrl(alert.external_id);
+    let fresh;
+    try { fresh = await resolveTicketUrl(getSources(env), alert.external_id); }
+    catch { return fail(502, 'Could not reach the ticket seller. Try again later.'); }
     await db.prepare('UPDATE concerts SET ticket_url = ? WHERE id = ?').bind(fresh, alert.concert_id).run();
     await db.prepare('UPDATE alerts SET ticket_url = ?, link_reported = 1 WHERE concert_id = ?').bind(fresh, alert.concert_id).run();
     return json({ ticket_url: fresh });
@@ -246,9 +291,9 @@ async function handle(request, env, now) {
   // ---- demo controls
   if (path.startsWith('/api/dev/')) {
     if (env.DEMO_MODE !== 'true') return fail(404, 'Not found.');
-    if (path === '/api/dev/status' && method === 'GET') return json({ demo: true });
-    if (path === '/api/dev/run-engine' && method === 'POST') return json(await runAlertEngine(db, now));
-    if (path === '/api/dev/refresh' && method === 'POST') return json(await refreshConcerts(db, now));
+    if (path === '/api/dev/status' && method === 'GET') return json({ demo: true, ticketmaster: !!getSources(env).tm });
+    if (path === '/api/dev/run-engine' && method === 'POST') return json(await runAlertEngine(env, now));
+    if (path === '/api/dev/refresh' && method === 'POST') return json(await refreshConcerts(env, now));
     if (path === '/api/dev/simulate' && method === 'POST') {
       const b = await readBody(request);
       const id = Number(b?.concert_id);
@@ -260,7 +305,7 @@ async function handle(request, env, now) {
       else if (b.action === 'seller-down') await db.prepare("INSERT INTO meta (key, value) VALUES ('seller_down', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(concert.external_id).run();
       else if (b.action === 'seller-up') await db.prepare("DELETE FROM meta WHERE key = 'seller_down'").run();
       else return fail(400, 'Unknown action.');
-      return json({ stats: await runAlertEngine(db, now) });
+      return json({ stats: await runAlertEngine(env, now) });
     }
   }
 
@@ -268,10 +313,10 @@ async function handle(request, env, now) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (!new URL(request.url).pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
     try {
-      return await handle(request, env, Date.now());
+      return await handle(request, env, Date.now(), ctx);
     } catch (err) {
       console.error(err);
       return fail(500, 'Something went wrong.');
@@ -280,8 +325,8 @@ export default {
   // Hourly cron: refresh concert data, then run the alert engine.
   async scheduled(_event, env, ctx) {
     ctx.waitUntil((async () => {
-      await refreshConcerts(env.DB);
-      console.log('alert engine', await runAlertEngine(env.DB));
+      console.log('refresh', await refreshConcerts(env));
+      console.log('alert engine', await runAlertEngine(env));
     })());
   },
 };

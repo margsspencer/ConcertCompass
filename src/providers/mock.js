@@ -1,6 +1,6 @@
 // Mock concert + streaming provider. Stands in for a real concert API (Ticketmaster,
 // Bandsintown) and Spotify/Apple Music. Artists, venues and shows are fictional.
-// A real provider only needs to export the same four functions.
+// Used in demo mode (DEMO_MODE=true) alongside, or instead of, Ticketmaster.
 
 const DAY = 86400000;
 
@@ -53,12 +53,17 @@ export const topArtists = (provider) =>
 export const knownArtists = () => Object.entries(ARTISTS).map(([name, genre]) => ({ name, genre }));
 export const venueList = () => Object.values(VENUES).map(([name, city, capacity]) => ({ name, city, capacity }));
 
+const STATE = { 'Winston-Salem': 'NC', Raleigh: 'NC', Charlotte: 'NC', Durham: 'NC', Atlanta: 'GA', Nashville: 'TN', 'New York': 'NY', Chicago: 'IL', Washington: 'DC' };
+
+export const isMockId = (externalId) => externalId.startsWith('mock-');
+
 export function fetchConcerts(anchorMs) {
   return SHOWS.map(([artist, vk, start, onsale, price, status = 'scheduled'], i) => {
     const [venue, city, capacity] = VENUES[vk];
     const externalId = `mock-${i + 1}`;
     return {
-      external_id: externalId, artist, genre: ARTISTS[artist], venue, city, capacity,
+      external_id: externalId, artist, genre: ARTISTS[artist], venue, venue_external_id: `mock-venue-${venue}`,
+      city, state: STATE[city], lat: null, lon: null, capacity,
       starts_at: anchorMs + start * DAY,
       onsale_at: onsale === null ? null : anchorMs + onsale * DAY,
       status, price_min: price,

@@ -1,7 +1,13 @@
 import { haversineMiles } from './geo.js';
-import * as provider from './providers/mock.js';
+import { getSources, confirmAvailability, mock } from './providers/index.js';
 
 const DAY = 86400000;
+// Cloudflare free plan: 50 outbound fetches per invocation, 10 ms CPU per cron run.
+// Each run spends a small budget and rotates through artists and cities across runs.
+const TM_CALLS_PER_RUN = 6;
+const TM_VERIFY_PER_RUN = 10;
+const TM_PAGE_SIZE = 20;
+const BATCH_CHUNK = 400;
 
 /**
  * Pure on-sale decision for one (user, concert) pair. Mirrors the use case rules.
@@ -31,7 +37,8 @@ function deliver(user, subject, url) {
 
 const CANDIDATES_SQL = `
   SELECT c.id AS concert_id, c.external_id, c.status, c.onsale_at, c.starts_at, c.price_min, c.ticket_url,
-         a.name AS artist, v.name AS venue, ct.name AS venue_city, ct.lat AS venue_lat, ct.lon AS venue_lon,
+         a.name AS artist, v.name AS venue, ct.name AS venue_city,
+         COALESCE(v.lat, ct.lat) AS venue_lat, COALESCE(v.lon, ct.lon) AS venue_lon,
          u.id AS user_id, u.email, u.email_alerts, u.radius_miles, u.price_ceiling,
          uc.lat AS user_lat, uc.lon AS user_lon, ua.created_at AS flagged_at
   FROM concerts c
@@ -50,7 +57,10 @@ const insertAlert = (db, a) =>
     .bind(a.user_id, a.concert_id, a.kind, a.distance ?? null, a.priceNote ?? null, a.ticket_url, a.email_status, a.now).run();
 
 /** Idempotent: safe to run any number of times. Returns counts for logging/demo. */
-export async function runAlertEngine(db, now = Date.now()) {
+export async function runAlertEngine(env, now = Date.now()) {
+  const db = env.DB;
+  const sources = getSources(env);
+  let verifyBudget = Number(env.TM_VERIFY_PER_RUN ?? TM_VERIFY_PER_RUN);
   const stats = { onsale: 0, held: 0, skipped: 0, reminders: 0, updates: 0 };
   const down = new Set(
     ((await db.prepare("SELECT value FROM meta WHERE key = 'seller_down'").first())?.value ?? '').split(',').filter(Boolean));
@@ -61,11 +71,17 @@ export async function runAlertEngine(db, now = Date.now()) {
   for (const row of rows) {
     const d = decideOnSale(row, now);
     if (!d.send) { stats.skipped++; continue; }
-    if (!verified.has(row.external_id)) verified.set(row.external_id, provider.confirmAvailability(row.external_id, down));
+    if (!verified.has(row.external_id)) {
+      const isMock = mock.isMockId(row.external_id);
+      if (!isMock && verifyBudget <= 0) { stats.held++; continue; } // out of API budget: check next run
+      if (!isMock) verifyBudget--;
+      verified.set(row.external_id, await confirmAvailability(sources, row.external_id, { down, now }));
+    }
     const seller = verified.get(row.external_id);
     if (!seller.reachable || !seller.available) { stats.held++; continue; } // 5a: hold, retry next run
-    const status = deliver(row, `Tickets on sale: ${row.artist}`, row.ticket_url);
-    await insertAlert(db, { ...row, kind: 'onsale', distance: d.distance, priceNote: d.priceNote, email_status: status, now });
+    const url = seller.url ?? row.ticket_url;
+    const status = deliver(row, `Tickets on sale: ${row.artist}`, url);
+    await insertAlert(db, { ...row, ticket_url: url, kind: 'onsale', distance: d.distance, priceNote: d.priceNote, email_status: status, now });
     stats.onsale++;
   }
 
@@ -97,30 +113,102 @@ export async function runAlertEngine(db, now = Date.now()) {
   return stats;
 }
 
-/** Upserts provider data. On provider failure keeps last saved data (1a). */
-export async function refreshConcerts(db, now = Date.now()) {
-  let shows;
-  try {
-    let anchor = (await db.prepare("SELECT value FROM meta WHERE key = 'anchor'").first())?.value;
-    if (!anchor) {
-      anchor = String(now);
-      await db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('anchor', ?)").bind(anchor).run();
-    }
-    shows = provider.fetchConcerts(Number(anchor));
-  } catch (err) {
-    console.error('concert provider unavailable, keeping last saved data', err);
-    return { refreshed: 0, error: true };
-  }
-  const cities = new Map((await db.prepare('SELECT id, name FROM cities').all()).results.map((c) => [c.name, c.id]));
+/** Turns provider shows into one de-duplicated list of upsert statements. */
+function upsertStatements(db, shows) {
+  const stmts = [];
+  const seen = new Set();
+  const once = (key) => (seen.has(key) ? false : (seen.add(key), true));
   for (const s of shows) {
-    await db.prepare('INSERT OR IGNORE INTO artists (name, genre) VALUES (?, ?)').bind(s.artist, s.genre).run();
-    await db.prepare('INSERT OR IGNORE INTO venues (name, city_id, capacity) VALUES (?, ?, ?)').bind(s.venue, cities.get(s.city), s.capacity).run();
-    await db.prepare(
-      `INSERT INTO concerts (external_id, artist_id, venue_id, starts_at, onsale_at, status, price_min, ticket_url)
-       VALUES (?, (SELECT id FROM artists WHERE name = ?), (SELECT id FROM venues WHERE name = ?), ?, ?, ?, ?, ?)
-       ON CONFLICT(external_id) DO UPDATE SET starts_at = excluded.starts_at, onsale_at = excluded.onsale_at,
-         status = excluded.status, price_min = excluded.price_min, ticket_url = excluded.ticket_url`)
-      .bind(s.external_id, s.artist, s.venue, s.starts_at, s.onsale_at, s.status, s.price_min, s.ticket_url).run();
+    if (!s.state || !s.city) continue; // can't place it; skip rather than fail the whole batch
+    if (s.lat != null && once(`c|${s.city}|${s.state}`)) {
+      stmts.push(db.prepare('INSERT OR IGNORE INTO cities (name, state, lat, lon) VALUES (?, ?, ?, ?)').bind(s.city, s.state, s.lat, s.lon));
+    }
+    if (once(`a|${s.artist.toLowerCase()}`)) {
+      stmts.push(db.prepare('INSERT OR IGNORE INTO artists (name, genre) VALUES (?, ?)').bind(s.artist, s.genre ?? null));
+      if (s.genre) stmts.push(db.prepare('UPDATE artists SET genre = ? WHERE name = ? AND genre IS NULL').bind(s.genre, s.artist));
+    }
+    if (once(`v|${s.venue_external_id}`)) {
+      stmts.push(db.prepare(
+        `INSERT INTO venues (external_id, name, city_id, capacity, lat, lon)
+         VALUES (?, ?, (SELECT id FROM cities WHERE name = ? AND state = ?), ?, ?, ?)
+         ON CONFLICT(external_id) DO UPDATE SET name = excluded.name, lat = excluded.lat, lon = excluded.lon`)
+        .bind(s.venue_external_id, s.venue, s.city, s.state, s.capacity ?? null, s.lat, s.lon));
+    }
+    if (once(`e|${s.external_id}`)) {
+      stmts.push(db.prepare(
+        `INSERT INTO concerts (external_id, artist_id, venue_id, starts_at, onsale_at, status, price_min, ticket_url)
+         VALUES (?, (SELECT id FROM artists WHERE name = ?), (SELECT id FROM venues WHERE external_id = ?), ?, ?, ?, ?, ?)
+         ON CONFLICT(external_id) DO UPDATE SET starts_at = excluded.starts_at, onsale_at = excluded.onsale_at,
+           status = excluded.status, price_min = excluded.price_min, ticket_url = excluded.ticket_url`)
+        .bind(s.external_id, s.artist, s.venue_external_id, s.starts_at, s.onsale_at, s.status, s.price_min, s.ticket_url));
+    }
   }
-  return { refreshed: shows.length };
+  return stmts;
+}
+
+/** What to ask Ticketmaster this run: every flagged real artist and every user's home city, rotated. */
+async function ticketmasterTasks(db, budget) {
+  const mockNames = new Set(mock.knownArtists().map((a) => a.name.toLowerCase()));
+  const { results: artists } = await db.prepare(
+    'SELECT DISTINCT a.name FROM user_artists ua JOIN artists a ON a.id = ua.artist_id ORDER BY a.id').all();
+  const { results: cities } = await db.prepare(
+    `SELECT ct.lat, ct.lon, MAX(u.radius_miles) AS radius FROM users u JOIN cities ct ON ct.id = u.city_id
+     GROUP BY ct.id ORDER BY ct.id`).all();
+  const all = [
+    ...cities.map((c) => ({ kind: 'near', lat: c.lat, lon: c.lon, radius: c.radius })),
+    ...artists.filter((a) => !mockNames.has(a.name.toLowerCase())).map((a) => ({ kind: 'artist', name: a.name })),
+  ];
+  if (all.length <= budget) return { tasks: all, next: 0 };
+  const cursor = Number((await db.prepare("SELECT value FROM meta WHERE key = 'tm_cursor'").first())?.value ?? 0) % all.length;
+  const tasks = Array.from({ length: budget }, (_, i) => all[(cursor + i) % all.length]);
+  return { tasks, next: (cursor + budget) % all.length };
+}
+
+/**
+ * Pulls concert data and upserts it. On provider failure keeps the last saved data (1a).
+ * `only` limits a run to specific work, e.g. { artists: ['Phoebe Bridgers'] } right after a fan
+ * flags someone, or { cities: [{lat, lon, radius}] } after they set a home city.
+ */
+export async function refreshConcerts(env, now = Date.now(), only = null) {
+  const db = env.DB;
+  const { tm, demo } = getSources(env);
+  const shows = [];
+  const stats = { refreshed: 0, calls: 0, errors: 0 };
+
+  if (demo && !only) {
+    // Demo dates are relative to an anchor day. Roll it forward every two weeks so the
+    // fictional calendar never ages into the past (shows 3–12 weeks out stay upcoming).
+    let anchor = (await db.prepare("SELECT value FROM meta WHERE key = 'anchor'").first())?.value;
+    if (!anchor || now - Number(anchor) > 14 * DAY) {
+      anchor = String(now);
+      await db.prepare("INSERT INTO meta (key, value) VALUES ('anchor', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(anchor).run();
+    }
+    shows.push(...mock.fetchConcerts(Number(anchor)));
+  }
+
+  if (tm) {
+    let tasks, next = null;
+    if (only) {
+      tasks = [...(only.cities ?? []).map((c) => ({ kind: 'near', ...c })), ...(only.artists ?? []).map((name) => ({ kind: 'artist', name }))].slice(0, 10);
+    } else {
+      ({ tasks, next } = await ticketmasterTasks(db, Number(env.TM_CALLS_PER_RUN ?? TM_CALLS_PER_RUN)));
+    }
+    for (const t of tasks) {
+      try {
+        stats.calls++;
+        shows.push(...(t.kind === 'artist'
+          ? await tm.eventsForArtist(t.name, now)
+          : await tm.eventsNear(t.lat, t.lon, t.radius, now, TM_PAGE_SIZE)));
+      } catch (err) {
+        stats.errors++;
+        console.error('ticketmaster unavailable, keeping last saved data:', err.message);
+      }
+    }
+    if (next != null) await db.prepare("INSERT INTO meta (key, value) VALUES ('tm_cursor', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(String(next)).run();
+  }
+
+  const stmts = upsertStatements(db, shows);
+  for (let i = 0; i < stmts.length; i += BATCH_CHUNK) await db.batch(stmts.slice(i, i + BATCH_CHUNK)); // a batch = one D1 query
+  stats.refreshed = shows.length;
+  return stats;
 }

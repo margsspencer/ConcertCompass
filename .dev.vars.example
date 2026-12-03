@@ -1,0 +1,8 @@
+# Copy to .dev.vars (gitignored) for local development. Never commit real keys.
+
+# Ticketmaster Discovery API key: https://developer.ticketmaster.com → My Apps → Consumer Key
+TICKETMASTER_API_KEY=
+
+# Spotify app Client ID (not secret): https://developer.spotify.com/dashboard → your app → Settings
+# Redirect URI to register there: http://127.0.0.1:8787/api/auth/spotify/callback
+SPOTIFY_CLIENT_ID=
