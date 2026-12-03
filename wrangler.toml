@@ -10,7 +10,7 @@ run_worker_first = ["/api/*"]
 [[d1_databases]]
 binding = "DB"
 database_name = "concert-compass"
-database_id = "local-dev-placeholder"  # replace with the id from `wrangler d1 create concert-compass`
+database_id = "e5787c6b-435e-4b57-8b7d-2eda53c849b0"
 migrations_dir = "migrations"
 
 [triggers]
