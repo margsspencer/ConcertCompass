@@ -8,14 +8,22 @@
   },
   "scripts": {
     "dev": "wrangler d1 migrations apply concert-compass --local && wrangler dev",
-    "test": "node --test",
-    "deploy": "wrangler d1 migrations apply concert-compass --remote && wrangler deploy"
+    "test": "vitest run",
+    "deploy": "wrangler d1 migrations apply concert-compass --remote && wrangler deploy",
+    "test:coverage": "vitest run --coverage",
+    "test:e2e": "playwright test",
+    "test:e2e:coverage": "playwright test && nyc report && nyc check-coverage"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "module",
   "devDependencies": {
+    "@playwright/test": "^1.63.0",
+    "@vitest/coverage-v8": "^5.1.2",
+    "istanbul-lib-instrument": "^6.0.3",
+    "nyc": "^18.0.0",
+    "vitest": "^5.1.2",
     "wrangler": "^4.151.1"
   },
   "private": true
