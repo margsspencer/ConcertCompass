@@ -99,7 +99,7 @@ async function handle(request, env, now, ctx) {
   // ---- auth (public)
   if (path === '/api/auth/register' && method === 'POST') {
     const b = await readBody(request);
-    if (!b || !EMAIL_RE.test(b.email ?? '')) return fail(400, 'Enter a valid email address.');
+    if (!b || !EMAIL_RE.test((b.email ?? '').trim())) return fail(400, 'Enter a valid email address.');
     if (typeof b.password !== 'string' || b.password.length < 8) return fail(400, 'Password must be at least 8 characters.');
     const email = b.email.trim().toLowerCase();
     if (await db.prepare('SELECT 1 FROM users WHERE email = ?').bind(email).first()) return fail(409, 'An account with that email already exists.');

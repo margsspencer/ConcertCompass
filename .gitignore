@@ -2,3 +2,8 @@ node_modules/
 .wrangler/
 .DS_Store
 .dev.vars
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
+recordings/

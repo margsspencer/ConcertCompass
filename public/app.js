@@ -259,7 +259,7 @@ async function render() {
   const tab = TABS.find((t) => t[0] === state.tab) ?? TABS[0];
   renderTabs();
   try { view.replaceChildren(...[await tab[2]()].flat(Infinity).filter(Boolean)); }
-  catch (e) { view.replaceChildren(h('p', { class: 'empty' }, e.message)); }
+  catch (e) { if (state.me) view.replaceChildren(h('p', { class: 'empty' }, e.message)); } // 401 already showed the login form
   refreshBadge();
 }
 
@@ -267,7 +267,8 @@ async function boot() {
   try {
     const [me, cities] = await Promise.all([api('/api/me'), api('/api/cities')]);
     state.me = me.user; state.artists = me.artists; state.cities = cities; state.features = me.features ?? {};
-    if (!state.me.city_id) state.tab = 'settings';
+    // Keep the URL in step, or tapping Concerts from #concerts wouldn't fire hashchange.
+    if (!state.me.city_id) { state.tab = 'settings'; history.replaceState(null, '', '#settings'); }
   } catch { state.me = null; }
   render();
 }
