@@ -27,7 +27,19 @@ bash scripts/smoke.sh   # end-to-end checks against the running dev server (demo
   Before any alert is sent, the engine re-reads the live Ticketmaster listing and only alerts when it says
   tickets are on sale; otherwise the alert is held and retried next run.
 
-Both sources can run together.
+- **JamBase** (`src/providers/jambase.js`) turns on when `JAMBASE_API_KEY` is set and there is no
+  Ticketmaster key. It gives real upcoming US shows with real ticket links, with no partner approval needed.
+  1. Get a free Developer key at https://data.jambase.com (1,000 calls/month, non-commercial, attribution required).
+  2. Local: put it after `JAMBASE_API_KEY=` in `.dev.vars`.
+  3. Deployed: `npx wrangler secret put JAMBASE_API_KEY`.
+
+  JamBase has no on-sale dates or prices, so its shows appear in Concerts and Discover but **never trigger
+  an on-sale alert** (rule 2 needs a confirmed on-sale date). The app shows "Concert data from JamBase" as
+  the required credit. To stay inside the free quota (going over is billed), the hourly job makes 1 call,
+  on-demand fetches make at most 5, and all JamBase calls stop at 25 a day (`JB_DAILY_LIMIT`).
+  Note: each `scripts/smoke.sh` run against a server with the key uses about 5 calls.
+
+Ticketmaster wins when both keys are set, since only it has on-sale dates. Demo shows can run alongside either.
 
 ## Spotify
 

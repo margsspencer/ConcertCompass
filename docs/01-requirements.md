@@ -31,7 +31,7 @@ Concert information is scattered across artist sites, venues, ticketing sites an
 In scope: every functional requirement below, running end-to-end on Cloudflare Workers + D1, with a mobile-first web UI.
 
 Simulated (clearly isolated behind interfaces so they can be swapped for real services):
-- **Concert data service** — now real: Ticketmaster Discovery API (`src/providers/ticketmaster.js`) when `TICKETMASTER_API_KEY` is set. The fictional demo shows (`src/providers/mock.js`) remain for the live demo controls (`DEMO_MODE`). The seller check re-reads the live Ticketmaster listing before every alert (risk 6).
+- **Concert data service** — now real: Ticketmaster Discovery API (`src/providers/ticketmaster.js`) when `TICKETMASTER_API_KEY` is set. The fictional demo shows (`src/providers/mock.js`) remain for the live demo controls (`DEMO_MODE`). The seller check re-reads the live Ticketmaster listing before every alert (risk 6). Until Ticketmaster partner access is approved, real shows come from JamBase (`src/providers/jambase.js`, `JAMBASE_API_KEY`); JamBase has no on-sale dates, so those shows are listed with real ticket links but never alert (NFR1: never alert on unverified data).
 - **Streaming link** — real Spotify sign-in (OAuth with PKCE, `src/spotify.js`) when `SPOTIFY_CLIENT_ID` is set; reads top artists once and stores no tokens. Without it, a demo link imports sample artists. Apple Music remains demo-only.
 - **Email** — alert emails are written to the server log and the alert record (`email_status = logged`), not sent.
 - **Apple Music** — offered as a provider option using the same demo path (the report ranks it second after Spotify).

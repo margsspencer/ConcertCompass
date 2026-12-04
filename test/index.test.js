@@ -278,7 +278,7 @@ describe('the alert engine (through the demo controls)', () => {
 
   it('demo controls are hidden when demo mode is off', async () => {
     const c = await signedIn(demoEnv());
-    expect(await c.json('GET', '/api/dev/status')).toEqual({ demo: true, ticketmaster: false });
+    expect(await c.json('GET', '/api/dev/status')).toEqual({ demo: true, ticketmaster: false, jambase: false });
     expect((await c.json('POST', '/api/dev/refresh')).refreshed).toBe(23);
     const off = client({ DB: db(), DEMO_MODE: 'false' });
     await off.call('POST', '/api/auth/register', { email: 'x@example.com', password: 'hunter2hunter2' });
@@ -388,6 +388,92 @@ describe('Ticketmaster as the concert source', () => {
     const [alert] = await c.json('GET', '/api/alerts');
     fakeTicketmaster(() => ({ status: 500 }));
     expect((await c.call('POST', `/api/alerts/${alert.id}/report-link`)).status).toBe(502);
+  });
+});
+
+describe('JamBase as the concert source', () => {
+  // Shaped like a JamBase v3 event at a real venue in Winston-Salem.
+  const event = (id, artist, over = {}) => ({
+    identifier: `jambase:${id}`, url: `https://www.jambase.com/show/${id}`, eventStatus: 'scheduled',
+    startDate: new Date(Date.now() + 40 * 86400e3).toISOString().slice(0, 19),
+    location: {
+      name: 'The Ramkat', identifier: 'jambase:V1',
+      address: { addressLocality: 'Winston-Salem', addressRegion: { alternateName: 'NC' }, addressCountry: { identifier: 'US' }, 'x-timezone': 'America/New_York' },
+      geo: { latitude: 36.09, longitude: -80.25 },
+    },
+    offers: [{ url: `https://tickets.example/${id}`, category: 'ticketingLinkPrimary', priceSpecification: {} }],
+    performer: [{ name: artist, genre: ['indie-rock'], 'x-isHeadliner': true }],
+    ...over,
+  });
+  const fakeJamBase = (handler) => {
+    const calls = [];
+    vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+      const u = new URL(url);
+      calls.push({ u, auth: init?.headers?.Authorization });
+      const { status = 200, body = { success: true, events: [] } } = handler(u) ?? {};
+      return new Response(JSON.stringify(body), { status });
+    }));
+    return calls;
+  };
+  const jbEnv = (over = {}) => ({ DB: db(), DEMO_MODE: 'false', JAMBASE_API_KEY: 'KEY', ...over });
+
+  it('fetches a flagged artist\'s real shows with a ticket link, but never alerts (no on-sale date)', async () => {
+    const calls = fakeJamBase((u) => (u.searchParams.get('artistName') === 'Phoebe Bridgers'
+      ? { body: { success: true, events: [event('17', 'Phoebe Bridgers')] } } : null));
+    const env = jbEnv();
+    const c = await signedIn(env);
+    await c.json('POST', '/api/me/artists', { name: 'Phoebe Bridgers' });
+    await c.ctx.done();
+    const hit = calls.find(({ u }) => u.searchParams.get('artistName') === 'Phoebe Bridgers');
+    expect(hit.auth).toBe('Bearer KEY');
+    expect(hit.u.searchParams.has('apikey')).toBe(false);
+
+    const [show] = await c.json('GET', '/api/concerts');
+    expect(show).toMatchObject({ artist: 'Phoebe Bridgers', venue: 'The Ramkat', city: 'Winston-Salem, NC', source: 'jambase', ticket_url: 'https://tickets.example/17' });
+
+    await db().prepare('UPDATE user_artists SET created_at = 0').run();
+    expect((await runAlertEngine(env)).onsale).toBe(0);
+    expect(await c.json('GET', '/api/alerts')).toEqual([]);
+  });
+
+  it('tells the app JamBase is the source (for the attribution line), and Ticketmaster wins when both keys exist', async () => {
+    fakeJamBase(() => null);
+    const c = await signedIn(jbEnv());
+    expect((await c.json('GET', '/api/me')).features.concert_source).toBe('jambase');
+    expect(getSources(jbEnv({ TICKETMASTER_API_KEY: 'TM' })).live.name).toBe('ticketmaster');
+    expect(getSources(jbEnv()).demo).toBe(false);
+  });
+
+  it('stops calling JamBase for the day once the daily cap is reached', async () => {
+    const calls = fakeJamBase(() => null);
+    const env = jbEnv({ JB_DAILY_LIMIT: '3', JB_CALLS_PER_RUN: '2' });
+    const c = await signedIn(env);
+    for (const name of ['A1', 'A2', 'A3']) await c.json('POST', '/api/me/artists', { name });
+    await c.ctx.done();
+    // On-demand fetches (home city + 3 artists) already spent the 3 allowed calls.
+    expect(calls).toHaveLength(3);
+    const stats = await refreshConcerts(env);
+    expect(stats).toMatchObject({ calls: 0, capped: 2 });
+    expect(calls).toHaveLength(3);
+    // A new day resets the count.
+    await refreshConcerts(env, Date.now() + 86400e3);
+    expect(calls).toHaveLength(5);
+  });
+
+  it('keeps old data when JamBase is down, and a broken link re-reads the event', async () => {
+    fakeJamBase((u) => (u.pathname.endsWith('/events')
+      ? { body: { success: true, events: [event('18', 'Lorde')] } }
+      : { body: { success: true, event: event('18', 'Lorde', { offers: [{ url: 'https://tickets.example/new', category: 'ticketingLinkPrimary' }] }) } }));
+    const env = jbEnv();
+    const c = await signedIn(env);
+    await c.json('POST', '/api/me/artists', { name: 'Lorde' });
+    await c.ctx.done();
+    expect(await resolveTicketUrl(getSources(env), 'jb-18')).toBe('https://tickets.example/new');
+    expect(await confirmAvailability(getSources(env), 'jb-18', { down: new Set(), now: Date.now() })).toEqual({ reachable: true, available: false });
+
+    fakeJamBase(() => ({ status: 503 }));
+    expect(await refreshConcerts(env)).toMatchObject({ errors: 1, refreshed: 0 });
+    expect(await c.json('GET', '/api/concerts')).toHaveLength(1);
   });
 });
 

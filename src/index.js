@@ -1,7 +1,7 @@
 import { hashPassword, timingSafeEqual, createSession, userFromRequest, destroySession, sessionCookie, clearCookie } from './auth.js';
 import { runAlertEngine, refreshConcerts } from './alerts.js';
 import { haversineMiles } from './geo.js';
-import { getSources, resolveTicketUrl, mock } from './providers/index.js';
+import { getSources, resolveTicketUrl, sourceOf, mock } from './providers/index.js';
 import * as spotify from './spotify.js';
 
 const json = (data, status = 200, headers = {}) =>
@@ -14,7 +14,7 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 // ---- shared queries --------------------------------------------------------
 
 const CONCERT_SELECT = `
-  SELECT c.id, c.starts_at, c.onsale_at, c.status, c.price_min, c.ticket_url,
+  SELECT c.id, c.external_id, c.starts_at, c.onsale_at, c.status, c.price_min, c.ticket_url,
          a.id AS artist_id, a.name AS artist, a.genre, v.name AS venue, v.capacity, ct.name AS city, ct.state,
          COALESCE(v.lat, ct.lat) AS lat, COALESCE(v.lon, ct.lon) AS lon,
          EXISTS (SELECT 1 FROM user_artists ua WHERE ua.user_id = :uid AND ua.artist_id = a.id) AS flagged,
@@ -36,7 +36,7 @@ async function loadConcerts(db, user, now) {
     city: `${r.city}, ${r.state}`, starts_at: r.starts_at, onsale_at: r.onsale_at, status: r.status,
     on_sale: r.onsale_at != null && r.onsale_at <= now && r.status === 'scheduled',
     price_min: r.price_min, ticket_url: r.ticket_url, flagged: !!r.flagged, saved: r.saved_remind_days != null,
-    remind_days: r.saved_remind_days,
+    remind_days: r.saved_remind_days, source: sourceOf(r.external_id),
     distance_miles: home ? Math.round(haversineMiles(home.lat, home.lon, r.lat, r.lon)) : null,
   }));
 }
@@ -126,7 +126,7 @@ async function handle(request, env, now, ctx) {
     try {
       const { userId, returnTo, artists } = await spotify.finish(env, db, url.searchParams, now);
       await flagArtists(db, userId, artists, 'spotify', now);
-      if (artists.length && getSources(env).tm) ctx.waitUntil(refreshConcerts(env, Date.now(), { artists: artists.map((a) => a.name) }).catch((e) => console.error(e)));
+      if (artists.length && getSources(env).live) ctx.waitUntil(refreshConcerts(env, Date.now(), { artists: artists.map((a) => a.name) }).catch((e) => console.error(e)));
       return back(returnTo, { spotify: 'linked', n: String(artists.length) });
     } catch (err) {
       console.error('spotify link failed:', err.message);
@@ -147,10 +147,10 @@ async function handle(request, env, now, ctx) {
     return json({ ok: true }, 200, { 'Set-Cookie': clearCookie(secure) });
   }
   if (path === '/api/me' && method === 'GET') {
-    return json({ user: await publicUser(db, user), artists: await listUserArtists(db, user.id), features: { spotify_oauth: !!env.SPOTIFY_CLIENT_ID } });
+    return json({ user: await publicUser(db, user), artists: await listUserArtists(db, user.id), features: { spotify_oauth: !!env.SPOTIFY_CLIENT_ID, concert_source: getSources(env).live?.name ?? null } });
   }
   // Fetch real shows right away instead of waiting for the hourly run (no-op without a Ticketmaster key).
-  const fetchSoon = (only) => { if (getSources(env).tm) ctx.waitUntil(refreshConcerts(env, Date.now(), only).catch((e) => console.error(e))); };
+  const fetchSoon = (only) => { if (getSources(env).live) ctx.waitUntil(refreshConcerts(env, Date.now(), only).catch((e) => console.error(e))); };
 
   if (path === '/api/me/preferences' && method === 'PATCH') {
     const b = await readBody(request);
@@ -291,7 +291,7 @@ async function handle(request, env, now, ctx) {
   // ---- demo controls
   if (path.startsWith('/api/dev/')) {
     if (env.DEMO_MODE !== 'true') return fail(404, 'Not found.');
-    if (path === '/api/dev/status' && method === 'GET') return json({ demo: true, ticketmaster: !!getSources(env).tm });
+    if (path === '/api/dev/status' && method === 'GET') return json({ demo: true, ticketmaster: !!getSources(env).tm, jambase: !!getSources(env).jb });
     if (path === '/api/dev/run-engine' && method === 'POST') return json(await runAlertEngine(env, now));
     if (path === '/api/dev/refresh' && method === 'POST') return json(await refreshConcerts(env, now));
     if (path === '/api/dev/simulate' && method === 'POST') {

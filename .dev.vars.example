@@ -6,3 +6,7 @@ TICKETMASTER_API_KEY=
 # Spotify app Client ID (not secret): https://developer.spotify.com/dashboard → your app → Settings
 # Redirect URI to register there: http://127.0.0.1:8787/api/auth/spotify/callback
 SPOTIFY_CLIENT_ID=
+
+# JamBase Data API key (real shows while Ticketmaster access is pending): https://data.jambase.com
+# Free Developer plan: 1,000 calls/month. Used only when TICKETMASTER_API_KEY is empty.
+JAMBASE_API_KEY=

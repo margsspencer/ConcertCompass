@@ -7,6 +7,11 @@ const DAY = 86400000;
 const TM_CALLS_PER_RUN = 6;
 const TM_VERIFY_PER_RUN = 10;
 const TM_PAGE_SIZE = 20;
+// JamBase's free plan is 1,000 calls/month and bills overage, so cap calls per day (≈750/month)
+// and spend at most one call per hourly run on the rotation.
+const JB_DAILY_LIMIT = 25;
+const JB_CALLS_PER_RUN = 1;
+const JB_ON_DEMAND_MAX = 5;
 const BATCH_CHUNK = 400;
 
 /**
@@ -147,7 +152,7 @@ function upsertStatements(db, shows) {
 }
 
 /** What to ask Ticketmaster this run: every flagged real artist and every user's home city, rotated. */
-async function ticketmasterTasks(db, budget) {
+async function rotationTasks(db, budget, cursorKey) {
   const mockNames = new Set(mock.knownArtists().map((a) => a.name.toLowerCase()));
   const { results: artists } = await db.prepare(
     'SELECT DISTINCT a.name FROM user_artists ua JOIN artists a ON a.id = ua.artist_id ORDER BY a.id').all();
@@ -159,7 +164,7 @@ async function ticketmasterTasks(db, budget) {
     ...artists.filter((a) => !mockNames.has(a.name.toLowerCase())).map((a) => ({ kind: 'artist', name: a.name })),
   ];
   if (all.length <= budget) return { tasks: all, next: 0 };
-  const cursor = Number((await db.prepare("SELECT value FROM meta WHERE key = 'tm_cursor'").first())?.value ?? 0) % all.length;
+  const cursor = Number((await db.prepare('SELECT value FROM meta WHERE key = ?').bind(cursorKey).first())?.value ?? 0) % all.length;
   const tasks = Array.from({ length: budget }, (_, i) => all[(cursor + i) % all.length]);
   return { tasks, next: (cursor + budget) % all.length };
 }
@@ -171,7 +176,7 @@ async function ticketmasterTasks(db, budget) {
  */
 export async function refreshConcerts(env, now = Date.now(), only = null) {
   const db = env.DB;
-  const { tm, demo } = getSources(env);
+  const { live, demo } = getSources(env);
   const shows = [];
   const stats = { refreshed: 0, calls: 0, errors: 0 };
 
@@ -186,25 +191,46 @@ export async function refreshConcerts(env, now = Date.now(), only = null) {
     shows.push(...mock.fetchConcerts(Number(anchor)));
   }
 
-  if (tm) {
+  if (live) {
+    const isJb = live.name === 'jambase';
+    const cursorKey = isJb ? 'jb_cursor' : 'tm_cursor';
     let tasks, next = null;
     if (only) {
-      tasks = [...(only.cities ?? []).map((c) => ({ kind: 'near', ...c })), ...(only.artists ?? []).map((name) => ({ kind: 'artist', name }))].slice(0, 10);
+      tasks = [...(only.cities ?? []).map((c) => ({ kind: 'near', ...c })), ...(only.artists ?? []).map((name) => ({ kind: 'artist', name }))]
+        .slice(0, isJb ? JB_ON_DEMAND_MAX : 10);
     } else {
-      ({ tasks, next } = await ticketmasterTasks(db, Number(env.TM_CALLS_PER_RUN ?? TM_CALLS_PER_RUN)));
+      const budget = isJb ? Number(env.JB_CALLS_PER_RUN ?? JB_CALLS_PER_RUN) : Number(env.TM_CALLS_PER_RUN ?? TM_CALLS_PER_RUN);
+      ({ tasks, next } = await rotationTasks(db, budget, cursorKey));
     }
+
+    // JamBase daily cap, so the free monthly quota is never exceeded (overage is billed, not blocked).
+    let day;
+    if (isJb) {
+      day = new Date(now).toISOString().slice(0, 10);
+      const [d, n] = ((await db.prepare("SELECT value FROM meta WHERE key = 'jb_calls'").first())?.value ?? '').split(':');
+      const used = d === day ? Number(n) || 0 : 0;
+      const left = Math.max(0, Number(env.JB_DAILY_LIMIT ?? JB_DAILY_LIMIT) - used);
+      if (tasks.length > left) { stats.capped = tasks.length - left; tasks = tasks.slice(0, left); next = null; }
+    }
+
     for (const t of tasks) {
       try {
         stats.calls++;
         shows.push(...(t.kind === 'artist'
-          ? await tm.eventsForArtist(t.name, now)
-          : await tm.eventsNear(t.lat, t.lon, t.radius, now, TM_PAGE_SIZE)));
+          ? await live.eventsForArtist(t.name, now)
+          : await live.eventsNear(t.lat, t.lon, t.radius, now, isJb ? 40 : TM_PAGE_SIZE)));
       } catch (err) {
         stats.errors++;
-        console.error('ticketmaster unavailable, keeping last saved data:', err.message);
+        console.error(`${live.name} unavailable, keeping last saved data:`, err.message);
       }
     }
-    if (next != null) await db.prepare("INSERT INTO meta (key, value) VALUES ('tm_cursor', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(String(next)).run();
+    if (next != null) await db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').bind(cursorKey, String(next)).run();
+    // Atomic add, so background fetches finishing at the same time don't lose each other's counts.
+    if (isJb && stats.calls) {
+      await db.prepare(`INSERT INTO meta (key, value) VALUES ('jb_calls', ?1 || ':' || CAST(?2 AS INTEGER))
+        ON CONFLICT(key) DO UPDATE SET value = CASE WHEN substr(value, 1, 10) = ?1
+          THEN ?1 || ':' || CAST(CAST(substr(value, 12) AS INTEGER) + ?2 AS INTEGER) ELSE excluded.value END`).bind(day, stats.calls).run();
+    }
   }
 
   const stmts = upsertStatements(db, shows);

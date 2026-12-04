@@ -78,12 +78,14 @@ function concertCard(c, { showFlag = true } = {}) {
   if (c.status !== 'scheduled') badges.push(h('span', { class: 'badge bad' }, c.status));
   else if (c.on_sale) badges.push(h('span', { class: 'badge ok' }, 'On sale'));
   else if (c.onsale_at) badges.push(h('span', { class: 'badge warn' }, `On sale ${fmtDate(c.onsale_at)}`));
-  else badges.push(h('span', { class: 'badge' }, 'On-sale date TBA'));
+  else if (c.source !== 'jambase') badges.push(h('span', { class: 'badge' }, 'On-sale date TBA')); // JamBase never lists on-sale dates
+  // JamBase shows have a real ticket link but no on-sale date, so link straight to the seller.
+  const ticketsLink = c.status === 'scheduled' && (c.on_sale || c.source === 'jambase');
   if (showFlag && c.flagged) badges.push(h('span', { class: 'badge brand' }, 'Flagged'));
   if (c.small_venue) badges.push(h('span', { class: 'badge' }, 'Small venue'));
 
   const actions = [];
-  if (c.status === 'scheduled' && c.on_sale) actions.push(h('a', { class: 'btn primary small', href: c.ticket_url, target: '_blank', rel: 'noopener noreferrer' }, 'Tickets'));
+  if (ticketsLink) actions.push(h('a', { class: 'btn primary small', href: c.ticket_url, target: '_blank', rel: 'noopener noreferrer' }, 'Tickets'));
   actions.push(c.saved
     ? h('button', { class: 'small', onclick: guard(async () => { await api(`/api/saved/${c.id}`, { method: 'DELETE' }); toast('Removed from saved'); render(); }) }, 'Unsave')
     : h('button', { class: 'small', onclick: guard(async () => { await api(`/api/saved/${c.id}`, { method: 'PUT', body: { remind_days: 7 } }); toast('Saved — we’ll remind you 7 days before'); render(); }) }, 'Save'));
@@ -91,12 +93,16 @@ function concertCard(c, { showFlag = true } = {}) {
   return h('article', { class: 'card' },
     h('div', { class: 'row between' }, h('h4', {}, c.artist), h('div', { class: 'row' }, badges)),
     h('div', { class: 'meta' }, `${c.venue} · ${c.city}`),
-    h('div', { class: 'meta' }, `${fmtDate(c.starts_at)}${c.distance_miles != null ? ` · ${c.distance_miles} mi away` : ''} · ${money(c.price_min)}`),
+    h('div', { class: 'meta' }, `${fmtDate(c.starts_at)}${c.distance_miles != null ? ` · ${c.distance_miles} mi away` : ''} · ${c.source === 'jambase' && c.price_min == null ? 'via JamBase' : money(c.price_min)}`),
     c.saved && c.remind_days ? h('div', { class: 'meta' }, `Reminder ${c.remind_days} days before`) : null,
     h('div', { class: 'row', style: 'margin-top:10px' }, actions));
 }
 
 const emptyState = (msg) => h('p', { class: 'empty' }, msg);
+// JamBase's terms require attribution wherever its data is shown.
+const credit = () => state.features.concert_source === 'jambase'
+  ? h('p', { class: 'meta credit' }, 'Concert data from ', h('a', { href: 'https://www.jambase.com', target: '_blank', rel: 'noopener noreferrer' }, 'JamBase'))
+  : null;
 const needsSetup = () => !state.me.city_id
   ? h('div', { class: 'card' }, h('strong', {}, 'Set your city first. '), 'We use it to show nearby concerts and distance. ',
       h('button', { class: 'small', onclick: () => go('settings') }, 'Open settings'))
@@ -110,7 +116,7 @@ async function concertsTab() {
     ['nearby', 'all'].map((s) => h('button', { 'aria-pressed': String(state.concertScope === s), onclick: () => { state.concertScope = s; render(); } },
       s === 'nearby' ? `Within ${state.me.radius_miles} mi` : 'Everywhere')));
   return [h('h2', {}, 'Concerts'), needsSetup(), seg,
-    list.length ? list.map((c) => concertCard(c)) : emptyState('No concerts match your radius. Try a larger radius in Settings.')];
+    list.length ? list.map((c) => concertCard(c)) : emptyState('No concerts match your radius. Try a larger radius in Settings.'), credit()];
 }
 
 async function alertsTab() {
@@ -149,7 +155,7 @@ async function discoverTab() {
     h('h3', {}, 'Similar to what you listen to'),
     similar.length ? similar.map((c) => concertCard(c, { showFlag: false })) : emptyState('Flag artists with genres to see similar shows.'),
     h('h3', {}, 'Small venues near you'),
-    small_venues.length ? small_venues.map((c) => concertCard(c, { showFlag: false })) : emptyState('No small-venue shows in range.')];
+    small_venues.length ? small_venues.map((c) => concertCard(c, { showFlag: false })) : emptyState('No small-venue shows in range.'), credit()];
 }
 
 async function settingsTab() {
