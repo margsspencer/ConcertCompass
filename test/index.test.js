@@ -31,7 +31,7 @@ describe('accounts', () => {
 
   it('lists the cities without logging in', async () => {
     const cities = await client(demoEnv()).json('GET', '/api/cities');
-    expect(cities[0]).toEqual({ id: 5, name: 'Atlanta', state: 'GA' });
+    expect(cities[0]).toEqual({ id: 5, name: 'Atlanta', state: 'GA', population: expect.any(Number) });
     expect(cities).toHaveLength(14);
   });
 });
@@ -72,6 +72,33 @@ describe('flagged artists', () => {
     await c.json('POST', '/api/me/artists', { name: 'Hozier' });
     const { artists } = await c.json('POST', '/api/me/artists', { name: 'hozier', genre: 'soul' });
     expect(artists).toEqual([expect.objectContaining({ name: 'Hozier', genre: 'soul' })]);
+  });
+});
+
+describe('artist autocomplete', () => {
+  it('suggests artists we know, best match first, and ignores one-letter searches', async () => {
+    const c = await signedIn(demoEnv());
+    expect(await c.json('GET', '/api/artists/search?q=m')).toEqual([]);
+    expect(await c.json('GET', '/api/artists/search?q=ma')).toEqual(['Marble Tide', 'Mariah Linden']);
+    expect(await c.json('GET', '/api/artists/search?q=hollow')).toEqual(['Dusty Hollow Band']);
+    expect((await client(demoEnv()).call('GET', '/api/artists/search?q=ma')).status).toBe(401);
+  });
+
+  it('adds Ticketmaster matches when a key is set, without duplicates, and survives Ticketmaster being down', async () => {
+    const env = { DB: db(), DEMO_MODE: 'true', TICKETMASTER_API_KEY: 'KEY' };
+    const c = await signedIn(env, null);
+    const calls = [];
+    vi.stubGlobal('fetch', vi.fn(async (url) => {
+      const u = new URL(url); calls.push(u);
+      return new Response(JSON.stringify(u.pathname.endsWith('/attractions.json')
+        ? { _embedded: { attractions: [{ name: 'Juno Vale' }, { name: 'Junior Boys' }, {}] } } : {}));
+    }));
+    expect(await c.json('GET', '/api/artists/search?q=jun')).toEqual(['Juno Vale', 'Junior Boys']);
+    expect(calls.find((u) => u.pathname.endsWith('/attractions.json')).searchParams.get('keyword')).toBe('jun');
+
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 503 })));
+    expect(await c.json('GET', '/api/artists/search?q=jun')).toEqual(['Juno Vale']);
   });
 });
 
@@ -125,7 +152,7 @@ describe('real Spotify sign-in', () => {
     fakeSpotify({ top: [{ name: 'Phoebe Bridgers', genres: ['Indie Folk'] }, { name: 'Boygenius', genres: [] }] });
     const res = await callback(c, { code: 'xyz', state });
     expect(res.status).toBe(302);
-    expect(res.headers.get('Location')).toBe('https://cc.test/?spotify=linked&n=2#settings');
+    expect(res.headers.get('Location')).toBe('https://cc.test/?spotify=linked&n=2#artists');
     const me = await c.json('GET', '/api/me');
     expect(me.user.streaming_provider).toBe('spotify');
     expect(me.artists).toEqual([
@@ -271,7 +298,7 @@ describe('the alert engine (through the demo controls)', () => {
     await c.json('POST', '/api/me/streaming', { provider: 'spotify' });
     await simulate(c, await concertId(c, 'Dusty Hollow Band', 'Motorco Stage'), 'onsale');
     const [alert] = await c.json('GET', '/api/alerts');
-    expect((await c.json('POST', `/api/alerts/${alert.id}/report-link`)).ticket_url).toMatch(/^https:\/\/tickets\.example\.com\/event\/mock-/);
+    expect((await c.json('POST', `/api/alerts/${alert.id}/report-link`)).ticket_url).toBe('https://www.ticketmaster.com/search?q=Dusty%20Hollow%20Band');
     expect((await c.json('GET', '/api/alerts'))[0].link_reported).toBe(1);
     expect((await c.call('POST', '/api/alerts/99999/report-link')).status).toBe(404);
   });

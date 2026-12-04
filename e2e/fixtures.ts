@@ -11,7 +11,7 @@ const DAY = 86400000;
 export const PASSWORD = "hunter2hunter2";
 export const EMAIL = "fan@example.com";
 
-type City = { id: number; name: string; state: string; lat: number; lon: number };
+type City = { id: number; name: string; state: string; lat: number; lon: number; population: number };
 type Show = {
   id: number; artist: string; genre: string; venue: string; capacity: number; city_id: number;
   starts_at: number; onsale_at: number | null; status: string; price_min: number | null;
@@ -23,11 +23,13 @@ type Alert = {
 };
 
 const CITIES: City[] = [
-  { id: 1, name: "Winston-Salem", state: "NC", lat: 36.0999, lon: -80.2442 },
-  { id: 2, name: "Raleigh", state: "NC", lat: 35.7796, lon: -78.6382 },
-  { id: 3, name: "Charlotte", state: "NC", lat: 35.2271, lon: -80.8431 },
-  { id: 4, name: "Durham", state: "NC", lat: 35.994, lon: -78.8986 },
-  { id: 6, name: "Nashville", state: "TN", lat: 36.1627, lon: -86.7816 },
+  { id: 1, name: "Winston-Salem", state: "NC", lat: 36.0999, lon: -80.2442, population: 249545 },
+  { id: 2, name: "Raleigh", state: "NC", lat: 35.7796, lon: -78.6382, population: 467665 },
+  { id: 3, name: "Charlotte", state: "NC", lat: 35.2271, lon: -80.8431, population: 874579 },
+  { id: 4, name: "Durham", state: "NC", lat: 35.994, lon: -78.8986, population: 283506 },
+  { id: 6, name: "Nashville", state: "TN", lat: 36.1627, lon: -86.7816, population: 692587 },
+  { id: 20, name: "Portland", state: "ME", lat: 43.6591, lon: -70.2568, population: 66881 },
+  { id: 21, name: "Portland", state: "OR", lat: 45.5152, lon: -122.6784, population: 652503 },
 ];
 
 const GENRES: Record<string, string> = {
@@ -141,7 +143,7 @@ export class FakeApi {
   }
 
   private route(method: string, path: string, url: URL, body: any): [number, unknown] {
-    if (path === "/api/cities" && method === "GET") return [200, CITIES.map(({ id, name, state }) => ({ id, name, state })).sort((a, b) => a.name.localeCompare(b.name))];
+    if (path === "/api/cities" && method === "GET") return [200, CITIES.map(({ id, name, state, population }) => ({ id, name, state, population })).sort((a, b) => a.name.localeCompare(b.name))];
 
     if ((path === "/api/auth/login" || path === "/api/auth/register") && method === "POST") {
       const email = String(body.email ?? "").trim().toLowerCase();
@@ -163,9 +165,14 @@ export class FakeApi {
     if (path === "/api/auth/logout" && method === "POST") { this.signedIn = false; return [200, { ok: true }]; }
     if (path === "/api/me" && method === "GET") return [200, { user: this.user, artists: this.artists, features: { spotify_oauth: this.spotifyOauth } }];
     if (path === "/api/me/preferences" && method === "PATCH") {
-      if (!Number.isInteger(body.radius_miles) || body.radius_miles < 1 || body.radius_miles > 3000) return [400, { error: "Radius must be 1–3000 miles." }];
+      if ("radius_miles" in body && (!Number.isInteger(body.radius_miles) || body.radius_miles < 1 || body.radius_miles > 3000)) return [400, { error: "Radius must be 1–3000 miles." }];
       this.user = { ...this.user, ...body };
       return [200, { user: this.user }];
+    }
+    if (path === "/api/artists/search" && method === "GET") {
+      const q = (url.searchParams.get("q") ?? "").toLowerCase();
+      const known = [...new Set([...Object.keys(GENRES), ...this.shows.map((s) => s.artist)])].sort();
+      return [200, q.length < 2 ? [] : known.filter((n) => n.toLowerCase().includes(q)).slice(0, 6)];
     }
     if (path === "/api/me/artists" && method === "POST") {
       this.flag(String(body.name).trim());
@@ -238,11 +245,11 @@ export class FakeApi {
     this.requests.push(key);
     const failure = this.failures.get(key);
     if (failure) return reply(failure.status, { error: failure.message });
-    // Real Spotify sign-in leaves the app for Spotify and comes back to #settings; skip straight to the return trip.
+    // Real Spotify sign-in leaves the app for Spotify and comes back to #artists; skip straight to the return trip.
     if (key === "GET /api/me/streaming/spotify/start") {
       for (const name of ["Phoebe Bridgers", "Boygenius", "Lorde"]) this.flag(name, "spotify");
       this.user.streaming_provider = "spotify";
-      return route.fulfill({ status: 302, headers: { location: "/?spotify=linked&n=3#settings" } });
+      return route.fulfill({ status: 302, headers: { location: "/?spotify=linked&n=3#artists" } });
     }
     const [status, body] = this.route(req.method(), url.pathname, url, req.postDataJSON() ?? {});
     if (status === 0) {

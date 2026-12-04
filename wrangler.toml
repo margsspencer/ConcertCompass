@@ -18,3 +18,4 @@ crons = ["0 * * * *"]
 
 [vars]
 DEMO_MODE = "true"  # enables /api/dev/* simulation endpoints; set "false" in production
+SPOTIFY_CLIENT_ID = "bfafc06b66474b96b5ea7d2e7b2dfb02"  # public OAuth client id (PKCE, no secret)

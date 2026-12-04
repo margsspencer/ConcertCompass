@@ -92,9 +92,17 @@ export const card = (page: Page, artist: string, venue?: string) =>
 export const tab = (page: Page, name: string) => page.locator("#tabs").getByRole("button", { name });
 export const toast = (page: Page) => page.locator("#toast");
 export const badge = (page: Page) => page.locator("#tabs .dot");
+export const heading = (page: Page, name: string) => page.getByRole("heading", { name, exact: true });
+
+/** Type into the Home city box and pick the matching suggestion, the way a fan does. */
+export async function pickCity(page: Page, typed: string, city: string) {
+  await page.getByLabel("Home city").fill(typed);
+  await page.getByRole("option", { name: city }).click();
+}
 
 /** Open the app on a tab and wait until that tab has rendered. */
-export async function openApp(page: Page, hash = "concerts") {
+export async function openApp(page: Page, hash = "home") {
   await page.goto(`/#${hash}`);
   await expect(page.locator("#view h2").first()).toBeVisible();
+  await expect(page.locator("#view [aria-busy]")).toHaveCount(0);
 }
