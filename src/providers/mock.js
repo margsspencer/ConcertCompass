@@ -72,7 +72,11 @@ export function fetchConcerts(anchorMs) {
   });
 }
 
-export const ticketUrl = (externalId) => `https://tickets.example.com/event/${externalId}`;
+// Demo shows aren't real listings, so their ticket button opens a real Ticketmaster search for the artist.
+export const ticketUrl = (externalId) => {
+  const show = SHOWS[Number(String(externalId).replace('mock-', '')) - 1];
+  return `https://www.ticketmaster.com/search?q=${encodeURIComponent(show ? show[0] : '')}`;
+};
 
 // The "ticket seller" check. `down` is a Set of external ids whose seller is unreachable.
 export function confirmAvailability(externalId, down = new Set()) {

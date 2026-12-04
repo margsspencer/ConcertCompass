@@ -98,6 +98,12 @@ export function createTicketmaster(apiKey, { baseUrl = BASE, fetchImpl = fetch, 
       return (data?._embedded?.events ?? []).map((e) => mapEvent(e, artistName)).filter(Boolean);
     },
 
+    /** Artist names for the "add an artist" autocomplete (one API call). */
+    async searchArtists(keyword) {
+      const data = await get('/attractions.json', { keyword, classificationName: 'music', size: '6' });
+      return (data?._embedded?.attractions ?? []).map((a) => a.name).filter(Boolean);
+    },
+
     /** Upcoming music near a point, for browsing and Discover (one API call). */
     async eventsNear(lat, lon, radiusMiles, now, size = 50) {
       const data = await get('/events.json', {

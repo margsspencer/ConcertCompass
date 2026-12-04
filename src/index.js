@@ -122,7 +122,7 @@ async function handle(request, env, now, ctx) {
   // Spotify sends the fan back here. Public route: the one-time state identifies the user, because
   // locally the sign-in returns on 127.0.0.1 where the localhost session cookie isn't sent.
   if (path === spotify.CALLBACK_PATH && method === 'GET') {
-    const back = (origin, query) => Response.redirect(`${origin}/?${new URLSearchParams(query)}#settings`, 302);
+    const back = (origin, query) => Response.redirect(`${origin}/?${new URLSearchParams(query)}#artists`, 302);
     try {
       const { userId, returnTo, artists } = await spotify.finish(env, db, url.searchParams, now);
       await flagArtists(db, userId, artists, 'spotify', now);
@@ -134,7 +134,7 @@ async function handle(request, env, now, ctx) {
     }
   }
   if (path === '/api/cities' && method === 'GET') {
-    return json((await db.prepare('SELECT id, name, state FROM cities ORDER BY name').all()).results);
+    return json((await db.prepare('SELECT id, name, state, population FROM cities ORDER BY name').all()).results);
   }
 
   // ---- everything below requires a session
@@ -202,6 +202,21 @@ async function handle(request, env, now, ctx) {
       await db.prepare('UPDATE artists SET genre = ? WHERE id = ?').bind(genre, id).run();
       return json({ artists: await listUserArtists(db, user.id) });
     }
+  }
+
+  // Autocomplete for adding an artist: names we already know, plus Ticketmaster's when a key is set.
+  if (path === '/api/artists/search' && method === 'GET') {
+    const q = (url.searchParams.get('q') ?? '').trim().slice(0, 80);
+    if (q.length < 2) return json([]);
+    const { results } = await db.prepare("SELECT name FROM artists WHERE name LIKE ? ORDER BY name LIKE ? DESC, name LIMIT 6")
+      .bind(`%${q}%`, `${q}%`).all();
+    const names = results.map((a) => a.name);
+    const { tm } = getSources(env);
+    if (tm && names.length < 6) {
+      try { names.push(...(await tm.searchArtists(q))); } catch (err) { console.error('artist search:', err.message); }
+    }
+    const seen = new Set();
+    return json(names.filter((n) => !seen.has(n.toLowerCase()) && seen.add(n.toLowerCase())).slice(0, 6));
   }
 
   // ---- streaming
